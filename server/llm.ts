@@ -25,9 +25,27 @@ function getClient(): Anthropic | null {
   }
 }
 
+const MAX_BODY_BYTES = 2_000_000;
+class BodyTooLargeError extends Error {}
+
+/** Other websites can POST to a local server. Only this app's own page may spend the API key. */
+export function isSameOrigin(origin: string | undefined, host: string | undefined): boolean {
+  if (!origin) return false; // Browsers always send Origin on POST, so this is not the app.
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false; // Includes the opaque "null" origin.
+  }
+}
+
 async function readJson(req: Connect.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > MAX_BODY_BYTES) throw new BodyTooLargeError();
+    chunks.push(c as Buffer);
+  }
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }
 
@@ -43,6 +61,7 @@ const middleware: Connect.NextHandleFunction = async (req, res, next) => {
     return send(200, { live: hasKey && getClient() !== null, model: MODEL });
   }
   if (req.url !== '/api/llm' || req.method !== 'POST') return next();
+  if (!isSameOrigin(req.headers.origin, req.headers.host)) return send(403, { error: 'Cross-origin requests are not allowed.' });
 
   const anthropic = getClient();
   if (!anthropic) return send(503, { error: 'No Anthropic credentials. Set ANTHROPIC_API_KEY and restart the dev server.' });
@@ -63,6 +82,8 @@ const middleware: Connect.NextHandleFunction = async (req, res, next) => {
     });
     send(200, { content: response.content, stop_reason: response.stop_reason, usage: response.usage });
   } catch (err) {
+    if (err instanceof BodyTooLargeError) return send(413, { error: 'Request body is too large.' });
+    if (err instanceof SyntaxError) return send(400, { error: 'Request body is not valid JSON.' });
     if (err instanceof Anthropic.AuthenticationError) return send(401, { error: 'Invalid Anthropic API key.' });
     if (err instanceof Anthropic.RateLimitError) return send(429, { error: 'Rate limited. Wait a moment and run again.' });
     if (err instanceof Anthropic.BadRequestError) return send(400, { error: `Bad request: ${err.message}` });
